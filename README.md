@@ -133,8 +133,3 @@ Every path in the repo, and why it exists:
 
 ## Design notes (interview)
 
-- **Code owns numbers** (counts, percentiles, dedupe, retry caps). **Model owns** ambiguity, title variants, skill names, prose, outlook.
-- `interrupt()` + `Command(resume=...)` + checkpointer is the required HITL pattern — not a fake `input()` inside a node (that would break a web resume).
-- Broaden is a **node + edge**, not an unbounded LLM loop.
-
-Write-up: [`WRITEUP.md`](WRITEUP.md).
