@@ -17,6 +17,7 @@ class Settings:
     openai_fallback_model: str
     google_api_key: str | None
     google_model: str
+    google_fallback_model: str
     adzuna_app_id: str | None
     adzuna_app_key: str | None
     auto_approve_plan: bool
@@ -24,9 +25,11 @@ class Settings:
     def __init__(self) -> None:
         self.openai_api_key = os.getenv("OPENAI_API_KEY") or None
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        self.openai_fallback_model = os.getenv("OPENAI_FALLBACK_MODEL", "gpt-4o-mini")
+        # A genuinely different model, used only if the primary fails twice.
+        self.openai_fallback_model = os.getenv("OPENAI_FALLBACK_MODEL", "gpt-4o")
         self.google_api_key = os.getenv("GOOGLE_API_KEY") or None
         self.google_model = os.getenv("GOOGLE_MODEL", "gemini-3.8-flash")
+        self.google_fallback_model = os.getenv("GOOGLE_FALLBACK_MODEL", "gemini-3.5-flash-lite")
         self.adzuna_app_id = os.getenv("ADZUNA_APP_ID") or None
         self.adzuna_app_key = os.getenv("ADZUNA_APP_KEY") or None
         self.auto_approve_plan = os.getenv("AUTO_APPROVE_PLAN", "false").lower() in {
@@ -47,26 +50,61 @@ def get_settings() -> Settings:
     return Settings()
 
 
-def build_llm(*, fallback: bool = False, temperature: float = 0) -> BaseChatModel:
-    """Return the primary LLM, or the fallback model when `fallback=True`."""
+def _make(provider: str, model: str, temperature: float) -> BaseChatModel:
     settings = get_settings()
-    if settings.openai_api_key:
+    if provider == "openai":
         from langchain_openai import ChatOpenAI
 
-        model = settings.openai_fallback_model if fallback else settings.openai_model
-        return ChatOpenAI(
-            model=model,
-            api_key=settings.openai_api_key,
-            temperature=temperature,
-        )
-    if settings.google_api_key:
-        from langchain_google_genai import ChatGoogleGenerativeAI
+        return ChatOpenAI(model=model, api_key=settings.openai_api_key, temperature=temperature)
+    from langchain_google_genai import ChatGoogleGenerativeAI
 
-        return ChatGoogleGenerativeAI(
-            model=settings.google_model,
-            google_api_key=settings.google_api_key,
-            temperature=temperature,
-        )
-    raise RuntimeError(
-        "No LLM API key found. Set OPENAI_API_KEY or GOOGLE_API_KEY in .env"
+    return ChatGoogleGenerativeAI(
+        model=model, google_api_key=settings.google_api_key, temperature=temperature
     )
+
+
+def _primary() -> tuple[str, str]:
+    s = get_settings()
+    if s.openai_api_key:
+        return "openai", s.openai_model
+    if s.google_api_key:
+        return "google", s.google_model
+    raise RuntimeError("No LLM API key found. Set OPENAI_API_KEY or GOOGLE_API_KEY in .env")
+
+
+def _fallback() -> tuple[str, str] | None:
+    """A different model from the primary, or None if there isn't one."""
+    s = get_settings()
+    provider, model = _primary()
+    if provider == "openai":
+        if s.openai_fallback_model != model:
+            return "openai", s.openai_fallback_model
+        if s.google_api_key:
+            return "google", s.google_model
+        return None
+    if s.google_fallback_model != model:
+        return "google", s.google_fallback_model
+    return None
+
+
+def primary_model_name() -> str:
+    provider, model = _primary()
+    return f"{provider}:{model}"
+
+
+def has_fallback() -> bool:
+    try:
+        return _fallback() is not None
+    except RuntimeError:
+        return False
+
+
+def build_llm(*, fallback: bool = False, temperature: float = 0) -> BaseChatModel:
+    """Return the primary LLM, or a *different* fallback model when `fallback=True`."""
+    if fallback:
+        choice = _fallback()
+        if choice is None:
+            raise RuntimeError("No fallback model configured")
+    else:
+        choice = _primary()
+    return _make(choice[0], choice[1], temperature)

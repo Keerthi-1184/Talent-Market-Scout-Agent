@@ -1,19 +1,10 @@
 .env
+__pycache__/
+*.pyc
+.pytest_cache/
 .venv/
 venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
 .streamlit/secrets.toml
-.langgraph_checkpoint.db
-.DS_Store
-.idea/
-.vscode/
-dist/
-build/
-*.log
-assessment.pdf
-Joveo_Talent_Agent_Assessment.pdf
+# never commit the assessment document
+*Assessment*.pdf
+Joveo_*.pdf

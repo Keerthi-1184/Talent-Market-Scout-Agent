@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from html import escape
 from pathlib import Path
 
 import streamlit as st
@@ -13,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from talent_scout.config import get_settings
 from talent_scout.graph import build_graph
+from talent_scout.llm_utils import preflight
 from talent_scout.runtime import (
     config_for,
     new_thread_id,
@@ -40,8 +42,8 @@ st.markdown(
       .block-container { max-width: 1280px; padding-top: 1.4rem; }
       .eyebrow { letter-spacing: .08em; text-transform: uppercase; font-size: .72rem; color: #64748b; margin-bottom: 0; }
       .badge { display:inline-block; padding: 2px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
-      .insight-card { border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; background: #fff; }
-      .section-card { border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; background: #f8fafc; }
+      .insight-card { border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; background: #fff; color: #0f172a; }
+      .section-card { border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; background: #f8fafc; color: #0f172a; }
       .outlook-banner { border-radius: 12px; padding: 16px 18px; margin: 8px 0 16px 0; }
       .muted { color: #64748b; font-size: 0.9rem; }
     </style>
@@ -52,23 +54,23 @@ st.markdown(
 
 @st.cache_resource
 def get_app():
-    """Compile once so MemorySaver survives Streamlit reruns."""
+    """Compile once so MemorySaver and the long-term Store survive Streamlit reruns."""
     return build_graph()
 
 
 def init_session() -> None:
-    if "thread_id" not in st.session_state:
-        st.session_state.thread_id = new_thread_id()
-    if "user_id" not in st.session_state:
-        st.session_state.user_id = "csm-demo"
-    if "phase" not in st.session_state:
-        st.session_state.phase = "idle"
-    if "error" not in st.session_state:
-        st.session_state.error = ""
-    if "last_brief" not in st.session_state:
-        st.session_state.last_brief = None
-    if "last_markdown" not in st.session_state:
-        st.session_state.last_markdown = ""
+    defaults = {
+        "thread_id": new_thread_id(),
+        "user_id": "csm-demo",
+        "phase": "idle",
+        "error": "",
+        "last_brief": None,
+        "last_markdown": "",
+        "is_sample": False,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
 
 
 def compiled():
@@ -76,23 +78,18 @@ def compiled():
 
 
 def current_interrupt():
-    return pending_interrupt(
-        st.session_state.thread_id,
-        st.session_state.user_id,
-        compiled=compiled(),
-    )
+    return pending_interrupt(st.session_state.thread_id, st.session_state.user_id, compiled=compiled())
 
 
 def current_values() -> dict:
-    snap = compiled().get_state(
-        config_for(st.session_state.thread_id, st.session_state.user_id)
-    )
+    snap = compiled().get_state(config_for(st.session_state.thread_id, st.session_state.user_id))
     return dict(snap.values) if snap else {}
 
 
 def cache_brief_from_values(values: dict) -> None:
     if values.get("brief"):
         st.session_state.last_brief = values["brief"]
+        st.session_state.is_sample = False
     if values.get("brief_markdown"):
         st.session_state.last_markdown = values["brief_markdown"]
 
@@ -101,6 +98,7 @@ def run_start(request: str, skip_plan: bool) -> None:
     st.session_state.error = ""
     st.session_state.last_brief = None
     st.session_state.last_markdown = ""
+    st.session_state.is_sample = False
     try:
         with st.spinner("Scouting the market — intake, fetch, analyse, write brief…"):
             start_run(
@@ -113,7 +111,7 @@ def run_start(request: str, skip_plan: bool) -> None:
         st.session_state.phase = "running"
         cache_brief_from_values(current_values())
     except Exception as exc:  # noqa: BLE001
-        st.session_state.error = str(exc)
+        st.session_state.error = f"{type(exc).__name__}: {exc}"
         st.session_state.phase = "error"
 
 
@@ -129,14 +127,12 @@ def run_resume(value) -> None:
             )
         cache_brief_from_values(current_values())
     except Exception as exc:  # noqa: BLE001
-        st.session_state.error = str(exc)
+        st.session_state.error = f"{type(exc).__name__}: {exc}"
         st.session_state.phase = "error"
 
 
 def badge(label: str, fg: str, bg: str) -> str:
-    return (
-        f'<span class="badge" style="color:{fg};background:{bg};">{label}</span>'
-    )
+    return f'<span class="badge" style="color:{fg};background:{bg};">{escape(label)}</span>'
 
 
 def render_structured_brief(brief: dict, markdown: str) -> None:
@@ -150,30 +146,27 @@ def render_structured_brief(brief: dict, markdown: str) -> None:
     label = outlook.get("label") or "—"
     o_fg, o_bg = OUTLOOK_STYLE.get(label, ("#334155", "#e2e8f0"))
 
-    st.markdown(
-        f"### {role}, {location}",
-    )
+    if st.session_state.get("is_sample"):
+        st.info("This is a saved sample run, not a live result.")
+    st.markdown(f"### {role}, {location}")
+    if brief.get("low_data_warning"):
+        st.warning(brief["low_data_warning"])
+    # All model/posting-derived text is HTML-escaped before it is placed in raw HTML.
     st.markdown(
         f'<div class="outlook-banner" style="background:{o_bg};color:{o_fg};">'
-        f"<strong>Hiring outlook:</strong> {label}"
-        f"<div style='margin-top:6px;font-weight:500;color:#1e293b;'>{outlook.get('reason') or ''}</div>"
+        f"<strong>Hiring outlook:</strong> {escape(label)}"
+        f"<div style='margin-top:6px;font-weight:500;color:#1e293b;'>{escape(outlook.get('reason') or '')}</div>"
         f"</div>",
         unsafe_allow_html=True,
     )
 
-    m1, m2, m3 = st.columns(3)
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Postings analysed", notes.get("postings_analysed") or 0)
-    m2.metric("Broaden retries", notes.get("fetch_retries_used") or 0)
-    m3.metric("Insights", len(insights))
+    m2.metric("Postings fetched", notes.get("postings_fetched") or 0)
+    m3.metric("Broaden retries", notes.get("fetch_retries_used") or 0)
+    m4.metric("Insights", len(insights))
 
-    tabs = st.tabs(
-        [
-            "Readable brief",
-            "Markdown",
-            "JSON",
-            "Confidence & outlook legend",
-        ]
-    )
+    tabs = st.tabs(["Readable brief", "Markdown", "JSON", "Confidence & outlook legend"])
 
     with tabs[0]:
         st.markdown("#### Summary")
@@ -191,8 +184,8 @@ def render_structured_brief(brief: dict, markdown: str) -> None:
                 f'<div class="insight-card">'
                 f"{badge(conf, fg, bg)} "
                 f'<span class="muted">{n} posting{"s" if n != 1 else ""}</span>'
-                f'<div style="margin-top:8px;">{item.get("finding") or ""}</div>'
-                f'<div class="muted" style="margin-top:6px;">Why this tag: {item.get("why_this_confidence") or ""}</div>'
+                f'<div style="margin-top:8px;">{escape(item.get("finding") or "")}</div>'
+                f'<div class="muted" style="margin-top:6px;">Why this tag: {escape(item.get("why_this_confidence") or "")}</div>'
                 f"</div>",
                 unsafe_allow_html=True,
             )
@@ -202,21 +195,20 @@ def render_structured_brief(brief: dict, markdown: str) -> None:
         with c1:
             st.markdown(
                 f'<div class="section-card"><div class="muted">Suggested job title</div>'
-                f"<strong>{rec.get('suggested_job_title') or '—'}</strong></div>",
+                f"<strong>{escape(rec.get('suggested_job_title') or '—')}</strong></div>",
                 unsafe_allow_html=True,
             )
         with c2:
             st.markdown(
                 f'<div class="section-card"><div class="muted">Salary band</div>'
-                f"<strong>{rec.get('salary_band') or '—'}</strong></div>",
+                f"<strong>{escape(rec.get('salary_band') or '—')}</strong></div>",
                 unsafe_allow_html=True,
             )
         skills = rec.get("top_skills_for_jd") or []
         st.markdown("**Lead the job description with**")
-        if skills:
-            st.write(" · ".join(skills))
-        else:
-            st.write("—")
+        st.write(" · ".join(skills) if skills else "—")
+        if rec.get("jd_advice"):
+            st.caption(rec["jd_advice"])
 
         st.markdown("#### Run notes")
         questions = notes.get("questions_asked") or []
@@ -227,8 +219,9 @@ def render_structured_brief(brief: dict, markdown: str) -> None:
             st.markdown(f"**Answers given:** {notes.get('answers_given') or '—'}")
         else:
             st.markdown("- No clarifying questions (request was clear).")
-        st.markdown(f"- Postings analysed: **{notes.get('postings_analysed') or 0}**")
-        st.markdown(f"- Broaden retries used: **{notes.get('fetch_retries_used') or 0}**")
+        st.markdown(f"- Postings analysed: **{notes.get('postings_analysed') or 0}** "
+                    f"(of {notes.get('postings_fetched') or 0} fetched)")
+        st.markdown(f"- Broaden retries used: **{notes.get('fetch_retries_used') or 0}** of 2")
         assumptions = notes.get("assumptions") or []
         if assumptions:
             st.markdown("**Assumptions**")
@@ -242,21 +235,11 @@ def render_structured_brief(brief: dict, markdown: str) -> None:
 
         d1, d2 = st.columns(2)
         with d1:
-            st.download_button(
-                "Download Markdown",
-                data=markdown or "",
-                file_name="market_brief.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
+            st.download_button("Download Markdown", data=markdown or "", file_name="market_brief.md",
+                               mime="text/markdown", use_container_width=True)
         with d2:
-            st.download_button(
-                "Download JSON",
-                data=json.dumps(brief, indent=2),
-                file_name="market_brief.json",
-                mime="application/json",
-                use_container_width=True,
-            )
+            st.download_button("Download JSON", data=json.dumps(brief, indent=2), file_name="market_brief.json",
+                               mime="application/json", use_container_width=True)
 
     with tabs[1]:
         st.markdown(markdown or "_No markdown produced._")
@@ -264,17 +247,22 @@ def render_structured_brief(brief: dict, markdown: str) -> None:
 
     with tabs[2]:
         st.json(brief)
-        st.code(json.dumps(brief, indent=2), language="json")
 
     with tabs[3]:
-        st.markdown("**Confidence tags** (applied to every insight)")
-        st.markdown("- **High** — Strong, consistent evidence across many postings (typically n ≥ 30); safe to share.")
-        st.markdown("- **Medium** — Partial or mixed evidence, or 10–29 supporting postings; share with a caveat.")
-        st.markdown("- **Low** — Thin evidence (n < 10) or almost no salary disclosure; directional only.")
+        st.markdown("**Confidence tags** (computed in code from posting counts, never chosen by the LLM)")
+        st.markdown("- **High** — 40+ postings behind the finding (pay: 25+ disclosed salaries with a tight spread); safe to share.")
+        st.markdown("- **Medium** — 15–39 postings (pay: 10+), or a broadened search; share with a caveat.")
+        st.markdown("- **Low** — fewer than 15 postings (pay: fewer than 10); directional only.")
         st.markdown("**Hiring outlook** (exactly one per brief)")
         st.markdown("- **Favourable** — Plenty of talent relative to demand; standard pay is competitive.")
         st.markdown("- **Competitive** — Many employers chasing the same profile; pay and ad quality matter.")
         st.markdown("- **Hard to fill** — Scarce talent or high demand; expect long time-to-hire or premium pay.")
+
+
+@st.cache_resource
+def llm_status() -> tuple[str, str]:
+    """Checked once per server process (it costs one request). Use the sidebar button to re-check."""
+    return preflight()
 
 
 init_session()
@@ -282,9 +270,7 @@ settings = get_settings()
 
 st.markdown('<p class="eyebrow">Joveo-style CSM workspace</p>', unsafe_allow_html=True)
 st.title("Talent Market Scout")
-st.caption(
-    "Turns a hiring request into an evidence-backed market brief: volume, pay, skills, and hiring outlook."
-)
+st.caption("Turns a hiring request into an evidence-backed market brief: volume, pay, skills, and hiring outlook.")
 
 missing = []
 if not settings.has_llm():
@@ -293,6 +279,13 @@ if not settings.has_adzuna():
     missing.append("ADZUNA_APP_ID and ADZUNA_APP_KEY")
 if missing:
     st.warning("Add to `.env`: " + "; ".join(missing))
+
+if settings.has_llm():
+    _level, _message = llm_status()
+    if _level == "error":
+        st.error(f"{_message} Runs will fall back to rule-based output until this is fixed (check .env).")
+    elif _level == "warn":
+        st.warning(_message)
 
 sidebar, main = st.columns([0.95, 1.55], gap="large")
 
@@ -305,6 +298,9 @@ with sidebar:
         label_visibility="collapsed",
     )
     skip_plan = st.checkbox("Auto-approve search plan", value=True)
+    if settings.has_llm() and st.button("Re-check model", use_container_width=True):
+        llm_status.clear()
+        st.rerun()
     c1, c2 = st.columns(2)
     with c1:
         start = st.button("Scout the market", type="primary", use_container_width=True)
@@ -317,6 +313,7 @@ with sidebar:
         st.session_state.error = ""
         st.session_state.last_brief = None
         st.session_state.last_markdown = ""
+        st.session_state.is_sample = False
         st.rerun()
 
     if start and request.strip():
@@ -324,7 +321,7 @@ with sidebar:
         run_start(request.strip(), skip_plan)
         st.rerun()
 
-    payload = current_interrupt() if st.session_state.phase != "idle" else None
+    payload = current_interrupt() if st.session_state.phase not in {"idle", "sample"} else None
 
     if payload and payload.get("type") == "clarify":
         st.subheader("Clarifying questions")
@@ -357,12 +354,11 @@ with sidebar:
                 st.rerun()
 
     sample = ROOT / "samples" / "01_clear_data_analyst_bangalore"
-    if st.button("Load sample brief (Data Analyst, Bangalore)", use_container_width=True):
-        json_path = sample / "brief.json"
-        md_path = sample / "brief.md"
-        st.session_state.last_brief = json.loads(json_path.read_text(encoding="utf-8"))
-        st.session_state.last_markdown = md_path.read_text(encoding="utf-8")
+    if (sample / "brief.json").exists() and st.button("Load saved sample brief", use_container_width=True):
+        st.session_state.last_brief = json.loads((sample / "brief.json").read_text(encoding="utf-8"))
+        st.session_state.last_markdown = (sample / "brief.md").read_text(encoding="utf-8")
         st.session_state.phase = "sample"
+        st.session_state.is_sample = True
         st.rerun()
 
     if st.session_state.error:
@@ -372,10 +368,11 @@ with sidebar:
 
 with main:
     st.subheader("Market brief")
-    values = current_values() if st.session_state.phase not in {"idle", "sample"} else {}
+    live = st.session_state.phase not in {"idle", "sample"}
+    values = current_values() if live else {}
     if values.get("brief"):
         cache_brief_from_values(values)
-    payload = current_interrupt() if st.session_state.phase not in {"idle", "sample"} else None
+    payload = current_interrupt() if live else None
 
     brief = st.session_state.last_brief
     markdown = st.session_state.last_markdown or (values.get("brief_markdown") or "")
@@ -383,35 +380,24 @@ with main:
     if payload:
         st.info("Paused for your input on the left. The graph has not moved past this node.")
         if values.get("role") or values.get("location"):
-            st.json(
-                {
-                    "role": values.get("role"),
-                    "location": values.get("location"),
-                    "postings": len(values.get("postings") or []),
-                }
-            )
+            st.json({"role": values.get("role"), "location": values.get("location"),
+                     "postings": len(values.get("postings") or [])})
     elif brief:
         render_structured_brief(brief, markdown)
     elif st.session_state.phase == "running":
         st.write("Working through the graph…")
-        st.json(
-            {
-                "role": values.get("role"),
-                "location": values.get("location"),
-                "postings": len(values.get("postings") or []),
-                "fetch_retries": values.get("fetch_retries"),
-            }
-        )
+        st.json({"role": values.get("role"), "location": values.get("location"),
+                 "postings": len(values.get("postings") or []), "fetch_retries": values.get("fetch_retries")})
     else:
         st.markdown(
             """
-Submit a hiring request, or load the sample brief to see the output layout:
+Submit a hiring request to see the output layout:
 
-- **Summary** — 2–3 sentences  
-- **Insights** — each with High / Medium / Low and posting count  
-- **Recommendations** — title, salary band, JD skills  
-- **Hiring outlook** — Favourable, Competitive, or Hard to fill  
-- **Run notes** — questions, answers, assumptions  
+- **Summary** — 2–3 sentences
+- **Insights** — each with High / Medium / Low and posting count
+- **Recommendations** — title, salary band, JD skills
+- **Hiring outlook** — Favourable, Competitive, or Hard to fill
+- **Run notes** — questions, answers, assumptions, warnings
 - **Markdown** and **JSON** tabs for the same brief
             """
         )
