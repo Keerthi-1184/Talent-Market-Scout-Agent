@@ -2,7 +2,7 @@
 
 A **human-in-the-loop** LangGraph agent for customer success: type a hiring request, answer questions if the request is vague, and get an evidence-backed **talent market brief** (demand, pay, skills, hiring outlook) from **live Adzuna job postings**.
 
-Built for the Joveo AI Enablement intern assessment. The assessment PDF is **not** in this repo.
+
 
 ## What it does
 
